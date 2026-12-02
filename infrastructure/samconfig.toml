@@ -1,0 +1,42 @@
+version: 0.1
+
+# Configuration for development environment
+[dev.env]
+region = "us-east-1"
+stack_name = "graphql-serverless-dev"
+s3_bucket = "graphql-serverless-dev-artifacts"
+s3_prefix = "dev/"
+capabilities = "CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND"
+parameter_overrides = "Environment=development BuildNumber=local"
+image_repositories = []
+
+# Configuration for staging environment
+[staging.env]
+region = "us-east-1"
+stack_name = "graphql-serverless-staging"
+s3_bucket = "graphql-serverless-staging-artifacts"
+s3_prefix = "staging/"
+capabilities = "CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND"
+parameter_overrides = "Environment=staging BuildNumber=local"
+image_repositories = []
+
+# Configuration for production environment
+[prod.env]
+region = "us-east-1"
+stack_name = "graphql-serverless-prod"
+s3_bucket = "graphql-serverless-prod-artifacts"
+s3_prefix = "prod/"
+capabilities = "CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND"
+parameter_overrides = "Environment=production BuildNumber=local"
+image_repositories = []
+
+# Default configuration
+[default]
+deploy_context = "dev"
+environment = "dev"
+
+# Default environment variables
+[default.environment.variables]
+AWS_REGION = "us-east-1"
+LOG_LEVEL = "info"
+MALLOC_ARENA_MAX = "2"

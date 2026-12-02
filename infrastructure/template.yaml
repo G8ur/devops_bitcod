@@ -1,0 +1,703 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: |
+  GraphQL Serverless Architecture with RDS Integration
+  This template creates a complete serverless GraphQL backend with:
+  - Lambda functions for resolvers
+  - API Gateway for HTTP API
+  - RDS PostgreSQL database
+  - ECS Fargate GraphQL server
+  - S3 bucket for frontend hosting
+  - CloudWatch monitoring
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    AllowedValues:
+      - development
+      - staging
+      - production
+    Description: Environment name
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues:
+      - db.t4g.micro
+      - db.t4g.small
+      - db.t4g.medium
+      - db.t3.micro
+      - db.t3.small
+    Description: RDS instance class
+
+  DBName:
+    Type: String
+    Default: graphql_db
+    Description: Database name
+
+  DBUser:
+    Type: String
+    Default: graphql_user
+    Description: Database username
+
+  VPCId:
+    Type: AWS::EC2::VPC::Id
+    Default: ''
+    Description: Existing VPC ID (leave empty for new VPC)
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Default: ''
+    Description: List of subnet IDs for RDS (comma-separated for new VPC)
+
+  BuildNumber:
+    Type: String
+    Default: ''
+    Description: Build number for versioning
+
+Resources:
+  # =====================================================================
+  # VPC and Networking (New or Existing)
+  # =====================================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Condition: CreateNewVPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateNewVPC
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateNewVPC
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # =====================================================================
+  # RDS Subnet Groups
+  # =====================================================================
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "${AWS::StackName} DB Subnet Group"
+      SubnetIds: !If [CreateNewVPC, !Ref PublicSubnets, !Ref SubnetIds]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-db-subnet-group"
+
+  # =====================================================================
+  # RDS Security Group
+  # =====================================================================
+  RDSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for RDS
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ECSSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-rds-sg"
+
+  # =====================================================================
+  # RDS PostgreSQL Instance
+  # =====================================================================
+  GraphQLDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${AWS::StackName}-db"
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: postgres
+      EngineVersion: '15.7'
+      MasterUsername: admin_admin
+      MasterUserPassword: !ImportValue !Sub "${AWS::StackName}-DBPassword"
+      DBName: !Ref DBName
+      AllocatedStorage: 20
+      MaxAllocatedStorage: 100
+      StorageType: gp3
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      VPCSecurityGroups:
+        - !Ref RDSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      EnableIAMDatabaseAuthentication: true
+      BackupRetentionPeriod: 7
+      DeleteAutomatedBackups: true
+      PreferredBackupWindow: '03:00-04:00'
+      PreferredMaintenanceWindow: 'sun:04:00-sun:05:00'
+      MultiAZ: !If [IsProduction, true, false]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-database"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # =====================================================================
+  # Secrets Manager - Database Secret
+  # =====================================================================
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "/graphql-serverless/${AWS::StackName}/db-credentials"
+      Description: Database credentials for GraphQL Serverless
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username": "${DBUser}", "engine": "postgres", "host": "{{DatabaseEndpoint}}", "port": "5432", "dbname": "${DBName}"}'
+        GenerateSecretKey: password
+        ExcludePunctuation: true
+        IncludeSpace: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-db-secret"
+
+  # =====================================================================
+  # Lambda Function - GraphQL Resolvers
+  # =====================================================================
+  QueryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-QueryFunction"
+      Handler: src/query.handler
+      Runtime: nodejs20.x
+      CodeUri: ../lambda-functions/
+      Environment:
+        Variables:
+          TABLE_NAME: GraphQLData
+          REGION: !Ref AWS::Region
+          STAGE: !Ref Environment
+          DB_SECRET_NAME: !Ref DatabaseSecret
+      Events:
+        QueryEvent:
+          Type: Api
+          Properties:
+            Path: /query
+            Method: post
+            RestApiId: !Ref GraphQLApi
+            Auth:
+              Authorizer: LambdaTokenAuthorizer
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecret
+            - Effect: Allow
+              Action:
+                - rds-db:connect
+                - rds-db:execute
+              Resource: !Sub "arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${GraphQLDatabase}/*"
+      Timeout: 30
+      MemorySize: 256
+      Architectures:
+        - x86_64
+      EphemeralStorage:
+        Size: 512
+
+  MutationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-MutationFunction"
+      Handler: src/mutation.handler
+      Runtime: nodejs20.x
+      CodeUri: ../lambda-functions/
+      Environment:
+        Variables:
+          TABLE_NAME: GraphQLData
+          REGION: !Ref AWS::Region
+          STAGE: !Ref Environment
+          DB_SECRET_NAME: !Ref DatabaseSecret
+      Events:
+        MutationEvent:
+          Type: Api
+          Properties:
+            Path: /mutation
+            Method: post
+            RestApiId: !Ref GraphQLApi
+            Auth:
+              Authorizer: LambdaTokenAuthorizer
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecret
+            - Effect: Allow
+              Action:
+                - rds-db:connect
+                - rds-db:execute
+              Resource: !Sub "arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${GraphQLDatabase}/*"
+      Timeout: 30
+      MemorySize: 256
+
+  SubscriptionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-SubscriptionFunction"
+      Handler: src/subscription.handler
+      Runtime: nodejs20.x
+      CodeUri: ../lambda-functions/
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          STAGE: !Ref Environment
+      Events:
+        SubscriptionEvent:
+          Type: Api
+          Properties:
+            Path: /subscription
+            Method: post
+            RestApiId: !Ref GraphQLApi
+            Auth:
+              Authorizer: LambdaTokenAuthorizer
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecret
+      Timeout: 30
+      MemorySize: 256
+
+  # =====================================================================
+  # Lambda Execution Role (Detailed)
+  # =====================================================================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-execution-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: LambdaRDSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RDSAccess
+                Effect: Allow
+                Action:
+                  - rds-db:connect
+                  - rds-db:execute
+                  - rds-db:batch-execute
+                Resource:
+                  - Fn::Sub: arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${GraphQLDatabase}/${DBUser}
+              - Sid: SecretsManagerAccess
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Ref DatabaseSecret
+
+  # =====================================================================
+  # API Gateway HTTP API
+  # =====================================================================
+  GraphQLApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-graphql-api"
+      StageName: !Ref Environment
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - Content-Type
+          - X-Amz-Date
+          - Authorization
+          - X-Api-Key
+          - X-Amz-Security-Token
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        MaxAge: 3600
+
+  # =====================================================================
+  # API Gateway Authorizer Lambda
+  # =====================================================================
+  LambdaTokenAuthorizer:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-Authorizer"
+      Handler: src/authorizer.handler
+      Runtime: nodejs20.x
+      CodeUri: ../lambda-functions/
+      Environment:
+        Variables:
+          JWT_SECRET_ARN: !Ref DatabaseSecret
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecret
+      Timeout: 10
+      MemorySize: 128
+
+  # =====================================================================
+  # S3 Bucket for Frontend Hosting
+  # =====================================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-frontend-${AWS::AccountId}"
+      AccessControl: Private
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-frontend-bucket"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # =====================================================================
+  # CloudFront Distribution
+  # =====================================================================
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        Comment: GraphQL Serverless Frontend
+        DefaultRootObject: index.html
+        Aliases:
+          - !Ref FrontendDomain
+        ViewerCertificate:
+          AcmCertificateArn: !Ref FrontendCertificate
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+          LambdaFunctionAssociations: []
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: !Sub "origin-access-identity/cloudfront/${AWS::StackName}-oai"
+        PriceClass: PriceClass_100
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+        WebACLId: !Ref WebACL
+
+  # =====================================================================
+  # S3 Bucket Policy for CloudFront OAI
+  # =====================================================================
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontAccess
+            Effect: Allow
+            Principal:
+              CanonicalUser: !GetAtt FrontendDistribution.DomainName
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+
+  # =====================================================================
+  # Cognito for Authentication (Optional)
+  # =====================================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-user-pool"
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: false
+      PasswordPolicy:
+        MinimumLength: 8
+        RequireNumbers: true
+        RequireUppercase: true
+        RequireSymbols: true
+
+  # =====================================================================
+  # CloudWatch Logs and Alarms
+  # =====================================================================
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-*"
+      RetentionInDays: 30
+      DependsOn: LogSubscription
+
+  LogSubscription:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-LogProcessor"
+      Handler: index.handler
+      Runtime: nodejs20.x
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('Received event:', JSON.stringify(event, null, 2));
+            return { statusCode: 200 };
+          };
+      Role: !GetAtt LogProcessorRole.Arn
+
+  LogProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  # =====================================================================
+  # CloudWatch Alarms
+  # =====================================================================
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-LambdaErrorAlarm"
+      AlarmDescription: Alarm when Lambda error rate exceeds 1%
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlarmNotificationTopic
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref QueryFunction
+
+  RDSCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-RDSCPUAlarm"
+      AlarmDescription: Alarm when RDS CPU exceeds 80%
+      MetricName: CPUUtilization
+      Namespace: AWS/RDS
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 5
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlarmNotificationTopic
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref GraphQLDatabase
+
+  # =====================================================================
+  # SNS Topic for Alarms
+  # =====================================================================
+  AlarmNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alarms"
+      DisplayName: GraphQL Serverless Alarms
+
+  # =====================================================================
+  # ECS Fargate GraphQL Server (Optional - Private Deployment)
+  # =====================================================================
+  # Note: This requires a Dockerfile in graphql-server directory
+  GraphQLService:
+    Type: AWS::ECS::Service
+    Condition: CreateECS
+    Properties:
+      ServiceName: !Sub "${AWS::StackName}-graphql-service"
+      Cluster: !Ref GraphQLCluster
+      DesiredCount: 1
+      LaunchType: FARGATE
+      TaskDefinition: !Ref GraphQLTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref ECSSecurityGroup
+          Subnets: !If [CreateNewVPC, !Ref PrivateSubnets, !Ref SubnetIds]
+      LoadBalancers: []
+      HealthCheckGracePeriodSeconds: 60
+
+  GraphQLTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: CreateECS
+    Properties:
+      Family: !Sub "${AWS::StackName}-graphql-task"
+      Cpu: '512'
+      Memory: '1024'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: graphql-server
+          Image: !Sub "${ECRRepositoryName}:latest"
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: DB_SECRET_NAME
+              Value: !Ref DatabaseSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ECSLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: graphql
+
+  # =====================================================================
+  # ECS Cluster
+  # =====================================================================
+  GraphQLCluster:
+    Type: AWS::ECS::Cluster
+    Condition: CreateECS
+    Properties:
+      ClusterName: !Sub "${AWS::StackName}-cluster"
+
+  # =====================================================================
+  # IAM Roles for ECS
+  # =====================================================================
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateECS
+    Properties:
+      GroupDescription: ECS Fargate Security Group
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-ecs-sg"
+
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: CreateECS
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ECSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecret
+
+  # =====================================================================
+  # Output Values
+  # =====================================================================
+Outputs:
+  GraphQLApiUrl:
+    Description: GraphQL API endpoint
+    Value: !Sub "https://${GraphQLApi}.execute-api.${AWS::Region}.amazonaws.com/${AWS::StackName}"
+    Export: !Sub "${AWS::StackName}-api-url"
+
+  FrontendUrl:
+    Description: Frontend URL
+    Value: !Sub "https://${FrontendDistributionDomainName}"
+    Export: !Sub "${AWS::StackName}-frontend-url"
+
+  DatabaseEndpoint:
+    Description: RDS database endpoint
+    Value: !GetAtt GraphQLDatabase.Endpoint.Address
+    Export: !Sub "${AWS::StackName}-db-endpoint"
+
+  DatabaseSecretArn:
+    Description: Database secret ARN
+    Value: !Ref DatabaseSecret
+    Export: !Sub "${AWS::StackName}-db-secret-arn"
+
+  S3BucketName:
+    Description: Frontend S3 bucket name
+    Value: !Ref FrontendBucket
+    Export: !Sub "${AWS::StackName}-s3-bucket"
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref FrontendDistribution
+    Export: !Sub "${AWS::StackName}-cf-id"
+
+  AlarmTopicArn:
+    Description: SNS topic for alarm notifications
+    Value: !Ref AlarmNotificationTopic
+    Export: !Sub "${AWS::StackName}-alarm-topic"
+
+Conditions:
+  CreateNewVPC: !Equals [!Ref VPCId, '']
+  IsProduction: !Equals [!Ref Environment, 'production']
+  CreateECS: !Equals [!Ref Environment, 'production']

@@ -1,0 +1,21 @@
+{
+  "name": "graphql-serverless-infrastructure",
+  "version": "1.0.0",
+  "description": "AWS SAM template for GraphQL serverless infrastructure",
+  "scripts": {
+    "build": "sam build",
+    "validate": "sam validate",
+    "test": "sam local invoke",
+    "package": "sam package --output-template-file packaged.yaml",
+    "deploy": "sam deploy",
+    "deploy-guided": "sam deploy --guided",
+    "logs": "sam logs",
+    "list": "sam list",
+    "api": "sam local start-api"
+  },
+  "devDependencies": {
+    "aws-sam-cli": "^1.100.0",
+    "aws-cdk": "^2.166.0",
+    "typescript": "^5.5.0"
+  }
+}

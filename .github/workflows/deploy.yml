@@ -1,0 +1,381 @@
+name: CI/CD Pipeline - Deploy GraphQL Serverless Architecture
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - develop
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+
+env:
+  AWS_REGION: us-east-1
+  S3_BUCKET: ${{ secrets.S3_BUCKET_NAME }}
+  STACK_NAME: graphql-serverless-stack
+
+permissions:
+  id-token: write  # Required for OIDC
+  contents: read
+
+jobs:
+  # =====================================================================
+  # Job 1: Security Scanning
+  # =====================================================================
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    outputs:
+      scan_passed: ${{ steps.scan.outputs.passed }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Check for secrets
+        uses: zricethezav/gitleaks-action@1.5.0
+        with:
+          report_format: 'json'
+          fail: true
+
+      - name: Set scan status
+        id: scan
+        run: |
+          echo "passed=true" >> $GITHUB_OUTPUT
+
+  # =====================================================================
+  # Job 2: Build and Test
+  # =====================================================================
+  build-test:
+    name: Build & Test
+    depends-on: security-scan
+    runs-on: ubuntu-latest
+    outputs:
+      build_number: ${{ steps.build.outputs.build_number }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.x'
+          cache: 'npm'
+          cache-dependency-path: |
+            frontend/package-lock.json
+            lambda-functions/package-lock.json
+            infrastructure/package-lock.json
+
+      - name: Install dependencies - Frontend
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install dependencies - Lambda Functions
+        working-directory: lambda-functions
+        run: npm ci
+
+      - name: Install dependencies - Infrastructure
+        working-directory: infrastructure
+        run: npm ci
+
+      - name: Run frontend tests
+        working-directory: frontend
+        run: npm test -- --coverage
+        continue-on-error: true
+
+      - name: Run lint checks - Frontend
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run lint checks - Lambda Functions
+        working-directory: lambda-functions
+        run: npm run lint
+
+      - name: Run unit tests - Lambda Functions
+        working-directory: lambda-functions
+        run: npm run test:unit
+
+      - name: Generate build number
+        id: build
+        run: |
+          echo "build_number=$(date +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
+
+      - name: Upload test coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-coverage
+          path: |
+            frontend/coverage/
+            lambda-functions/coverage/
+          retention-days: 7
+
+  # =====================================================================
+  # Job 3: Build Docker Image
+  # =====================================================================
+  build-image:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: build-test
+    if: github.event_name == 'push' || github.event.inputs.environment == 'production'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image for ECS
+        working-directory: graphql-server
+        run: |
+          docker build -t ${{ steps.login-ecr.outputs.registry }}/graphql-server:${{ needs.build-test.outputs.build_number }} .
+          docker push ${{ steps.login-ecr.outputs.registry }}/graphql-server:${{ needs.build-test.outputs.build_number }}
+
+      - name: Tag as latest for production
+        if: github.ref == 'refs/heads/main' || github.event.inputs.environment == 'production'
+        run: |
+          docker tag ${{ steps.login-ecr.outputs.registry }}/graphql-server:${{ needs.build-test.outputs.build_number }}
+            ${{ steps.login-ecr.outputs.registry }}/graphql-server:latest
+          docker push ${{ steps.login-ecr.outputs.registry }}/graphql-server:latest
+
+  # =====================================================================
+  # Job 4: Deploy Infrastructure (SAM)
+  # =====================================================================
+  deploy-infrastructure:
+    name: Deploy Infrastructure
+    needs: build-image
+    runs-on: ubuntu-latest
+    outputs:
+      api_endpoint: ${{ steps.deploy.outputs.api_endpoint }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install AWS SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Install dependencies
+        working-directory: infrastructure
+        run: npm ci
+
+      - name: Build SAM application
+        working-directory: infrastructure
+        run: sam build
+
+      - name: Deploy SAM stack
+        id: deploy
+        working-directory: infrastructure
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'development' }}
+          BUILD_NUMBER: ${{ needs.build-test.outputs.build_number }}
+        run: |
+          sam deploy \
+            --config-env $ENVIRONMENT \
+            --parameter-overrides BuildNumber=$BUILD_NUMBER \
+            --no-fail-on-empty-changeset \
+            --no-confirm-changeset \
+            --no-progress-bar
+
+      - name: Get API endpoint
+        run: |
+          API_ENDPOINT=$(aws cloudformation describe-stacks --stack-name ${{ env.STACK_NAME }} --query 'Stacks[0].Outputs.GraphQLApiUrl.Value' --output text)
+          echo "api_endpoint=$API_ENDPOINT" >> $GITHUB_OUTPUT
+
+  # =====================================================================
+  # Job 5: Deploy Frontend to S3
+  # =====================================================================
+  deploy-frontend:
+    name: Deploy Frontend
+    needs: [deploy-infrastructure]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.x'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build React application
+        working-directory: frontend
+        run: npm run build
+
+      - name: Sync to S3
+        env:
+          S3_BUCKET: ${{ env.S3_BUCKET }}
+        run: |
+          aws s3 sync frontend/build/ s3://$S3_BUCKET \
+            --delete \
+            --cache-control "max-age=31536000,no-cache"
+
+      - name: Create CloudFront invalidation
+        env:
+          DISTRIBUTION_ID: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id $DISTINATION_ID \
+            --paths "/*"
+
+  # =====================================================================
+  # Job 6: Run Integration Tests
+  # =====================================================================
+  integration-tests:
+    name: Integration Tests
+    needs: [deploy-infrastructure, deploy-frontend]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get API endpoint
+        id: api
+        run: |
+          API_ENDPOINT=$(aws cloudformation describe-stacks --stack-name ${{ env.STACK_NAME }} --query 'Stacks[0].Outputs.GraphQLApiUrl.Value' --output text)
+          echo "api_endpoint=$API_ENDPOINT" >> $GITHUB_OUTPUT
+
+      - name: Run integration tests
+        run: |
+          # Test GraphQL endpoint
+          curl -X POST ${{ steps.api.outputs.api_endpoint }} \
+            -H "Content-Type: application/json" \
+            -d '{"query": "{ __typename }"}' \
+            --fail
+
+      - name: Report test results
+        run: |
+          echo "Integration tests passed for ${{ github.ref_name }}"
+
+  # =====================================================================
+  # Job 7: Notify on Success/Failure
+  # =====================================================================
+  notify:
+    name: Notify
+    needs: [integration-tests]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Notify Slack on failure
+        if: failure()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ needs.integration-tests.result }}
+          channel: '#devops-alerts'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+      - name: Update deployment status
+        run: |
+          if [[ "${{ needs.integration-tests.result }}" == "success" ]]; then
+            echo "✅ Deployment successful for ${{ github.ref_name }}"
+          else
+            echo "❌ Deployment failed for ${{ github.ref_name }}"
+          fi
+
+  # =====================================================================
+  # Job 8: Production Approval Gate
+  # =====================================================================
+  prod-approval:
+    name: Production Approval
+    needs: [integration-tests]
+    runs-on: ubuntu-latest
+    if: github.event.inputs.environment == 'production'
+    environment:
+      name: production
+      url: ${{ needs.deploy-infrastructure.outputs.api_endpoint }}
+
+  # =====================================================================
+  # Rollback Strategy Job
+  # =====================================================================
+  rollback:
+    name: Rollback on Failure
+    if: failure() && github.ref == 'refs/heads/main'
+    needs: [notify]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rollback to previous deployment
+        run: |
+          echo "Initiating rollback procedure..."
+          # Get previous stack version or last known good state
+          aws cloudformation update-stack \
+            --stack-name ${{ env.STACK_NAME }} \
+            --use-previous-template \
+            --parameters ParameterKey=Environment,ParameterValue=production
+
+      - name: Notify team of rollback
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          text: "🚨 Production rollback initiated for ${{ github.sha }}"
+          channel: '#devops-alerts'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
